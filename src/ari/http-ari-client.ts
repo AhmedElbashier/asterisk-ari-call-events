@@ -18,6 +18,7 @@ export class HttpAriClient implements AriClient {
   private ws?: WebSocket;
   private handlers: AriEventHandler[] = [];
   private closed = false;
+  private reconnectTimer?: ReturnType<typeof setTimeout>;
   private readonly fetchImpl: typeof fetch;
   private readonly auth: string;
 
@@ -52,10 +53,18 @@ export class HttpAriClient implements AriClient {
 
   async connect(): Promise<void> {
     this.closed = false;
+    this.clearReconnectTimer();
     await new Promise<void>((resolve, reject) => {
       const ws = new WebSocket(this.eventsUrl(), { headers: { Authorization: this.auth } });
       this.ws = ws;
-      ws.once("open", () => resolve());
+      ws.once("open", () => {
+        if (this.closed) {
+          ws.close();
+          resolve();
+          return;
+        }
+        resolve();
+      });
       ws.once("error", (err) => reject(err));
       ws.on("message", (data) => {
         let event: AriEvent;
@@ -67,15 +76,33 @@ export class HttpAriClient implements AriClient {
         for (const h of this.handlers) void Promise.resolve(h(event)).catch((e) => console.error("handler error", e));
       });
       ws.on("close", () => {
-        if (this.closed) return;
-        setTimeout(() => this.connect().catch((e) => console.error("ARI reconnect failed", e.message)), this.opts.reconnectDelayMs ?? 3000);
+        if (this.closed || this.ws !== ws) return;
+        this.scheduleReconnect();
       });
     });
   }
 
   async close(): Promise<void> {
     this.closed = true;
+    this.clearReconnectTimer();
     this.ws?.close();
+  }
+
+  private scheduleReconnect(): void {
+    this.clearReconnectTimer();
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = undefined;
+      if (this.closed) return;
+      void this.connect().catch((e: Error) => {
+        if (!this.closed) console.error("ARI reconnect failed", e.message);
+      });
+    }, this.opts.reconnectDelayMs ?? 3000);
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer === undefined) return;
+    clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = undefined;
   }
 
   async request(method: string, path: string, query: Record<string, string | number | undefined> = {}): Promise<unknown> {
